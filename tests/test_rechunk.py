@@ -9,7 +9,7 @@ import numpy
 import numpy as np
 import pytest
 import zarr
-from zarr.storage import FSStore
+from zarr.storage import LocalStore
 
 from rechunker import api
 
@@ -190,10 +190,10 @@ def test_get_dim_chunk(dask_chunks, chunk_ds, dim, target_chunks, expected):
 def target_store(tmp_path, request):
     if request.param == "mapper":
         pytest.importorskip("fsspec")
-        return FSStore(str(tmp_path) + "target.zarr")
+        return LocalStore(str(tmp_path) + "target.zarr")
     elif request.param == "group":
         pytest.importorskip("fsspec")
-        store = FSStore(str(tmp_path) + "group.target.zarr")
+        store = LocalStore(str(tmp_path) + "group.target.zarr")
         return zarr.group(store)
     else:
         return str(tmp_path / "mapper.target.zarr")
@@ -203,10 +203,10 @@ def target_store(tmp_path, request):
 def temp_store(tmp_path, request):
     if request.param == "mapper":
         pytest.importorskip("fsspec")
-        return FSStore(str(tmp_path) + "temp.zarr")
+        return LocalStore(str(tmp_path) + "temp.zarr")
     elif request.param == "group":
         pytest.importorskip("fsspec")
-        store = FSStore(str(tmp_path) + "group.temp.zarr")
+        store = LocalStore(str(tmp_path) + "group.temp.zarr")
         return zarr.group(store)
     else:
         return str(tmp_path / "mapper.temp.zarr")
@@ -236,7 +236,7 @@ def test_rechunk_dataset(
     ds["a"].encoding["chunks"] = source_chunks
     options = dict(
         a=dict(
-            compressor=zarr.Blosc(cname="zstd"),
+            compressor=zarr.codecs.BloscCodec(cname="zstd"),
             dtype="int32",
             scale_factor=0.1,
             _FillValue=-9999,
@@ -309,7 +309,7 @@ def test_rechunk_dataset_dimchunks(
     ds = example_dataset(shape).chunk(chunks=dict(zip(["x", "y"], source_chunks)))
     options = dict(
         a=dict(
-            compressor=zarr.Blosc(cname="zstd"),
+            compressor=zarr.codecs.BloscCodec(cname="zstd"),
             dtype="int32",
             scale_factor=0.1,
             _FillValue=-9999,
@@ -496,7 +496,7 @@ def test_rechunk_dask_array(
 def test_rechunk_group(tmp_path, executor, source_store, target_store, temp_store):
     if source_store.startswith("mapper"):
         pytest.importorskip("fsspec")
-        store_source = FSStore(str(tmp_path) + source_store)
+        store_source = LocalStore(str(tmp_path) + source_store)
     else:
         store_source = str(tmp_path / source_store)
 
@@ -504,9 +504,9 @@ def test_rechunk_group(tmp_path, executor, source_store, target_store, temp_stor
     group.create_group("foo/bar/baz")
 
     # 800 byte chunks
-    a = group.ones("a", shape=(5, 10, 20), chunks=(1, 10, 20), dtype="f4")
+    a = group.ones(name="a", shape=(5, 10, 20), chunks=(1, 10, 20), dtype="f4")
     a.attrs["description"] = "a array description"
-    b = group["foo/bar/baz"].ones("b", shape=(20,), chunks=(10,), dtype="f4")
+    b = group["foo/bar/baz"].ones(name="b", shape=(20,), chunks=(10,), dtype="f4")
     b.attrs["description"] = "b array description"
 
     # group attributes
@@ -580,9 +580,9 @@ def sample_zarr_group(tmp_path):
     group = zarr.group(path)
     group.attrs["foo"] = "bar"
     # 800 byte chunks
-    a = group.ones("a", shape=(10, 20, 40), chunks=(5, 10, 4), dtype="f4")
+    a = group.ones(name="a", shape=(10, 20, 40), chunks=(5, 10, 4), dtype="f4")
     a.attrs["foo"] = "bar"
-    b = group.ones("b", shape=(8000,), chunks=(200,), dtype="f4")
+    b = group.ones(name="b", shape=(8000,), chunks=(200,), dtype="f4")
     b.attrs["foo"] = "bar"
     return group
 
@@ -654,13 +654,15 @@ def test_repr_html(rechunked):
 
 
 def _is_collection(source):
-    xarray = pytest.importorskip("xarray")
+    try:
+        import xarray
 
-    assert isinstance(
-        source,
-        (dask.array.Array, zarr.core.Array, zarr.hierarchy.Group, xarray.Dataset),
-    )
-    return isinstance(source, (zarr.hierarchy.Group, xarray.Dataset))
+        collections = (zarr.Group, xarray.Dataset)
+    except ImportError:
+        collections = (zarr.Group,)
+
+    assert isinstance(source, (dask.array.Array, zarr.Array) + collections)
+    return isinstance(source, collections)
 
 
 def _wrap_options(source, options):
@@ -671,9 +673,7 @@ def _wrap_options(source, options):
 
 def test_rechunk_option_overwrite(rechunk_args):
     api.rechunk(**rechunk_args).execute()
-    # TODO: make this match more reliable based on outcome of
-    # https://github.com/zarr-developers/zarr-python/issues/605
-    with pytest.raises(ValueError, match=r"path .* contains an array"):
+    with pytest.raises(zarr.errors.ContainsArrayError):
         api.rechunk(**rechunk_args).execute()
     options = _wrap_options(rechunk_args["source"], dict(overwrite=True))
     api.rechunk(**rechunk_args, target_options=options).execute()
@@ -705,12 +705,12 @@ def test_rechunk_option_compression(rechunk_args):
         rechunked.execute()
         return sum(
             file.stat().st_size
-            for file in Path(rechunked._target.store.path).rglob("*")
+            for file in Path(rechunked._target.store.root).rglob("*")
         )
 
     size_uncompressed = rechunk(None)
     size_compressed = rechunk(
-        zarr.Blosc(cname="zstd", clevel=9, shuffle=zarr.Blosc.SHUFFLE)
+        zarr.codecs.BloscCodec(cname="zstd", clevel=9, shuffle="shuffle")
     )
     assert size_compressed < size_uncompressed
 
@@ -839,3 +839,62 @@ def test_rechunk_group_to_group_with_name(tmp_path):
             target_group,
             array_name="foo",
         )
+
+
+@pytest.mark.parametrize("executor", ["python", "dask"])
+@pytest.mark.parametrize("option_style", ["zarr3", "zarr2"])
+def test_rechunk_rows_to_columns_in_group(tmp_path, executor, option_style):
+    """Side-channel trace layout: rows written one capture batch at a time,
+    rechunked into whole-column chunks inside the same zarr 3 group, with
+    the temporary array in a subgroup and ``max_mem`` smaller than the
+    array, so that the intermediate store is used."""
+    shape, source_chunks, target_chunks = (4000, 948), (400, 948), (4000, 5)
+    rng = np.random.default_rng(0)
+    data = rng.integers(-2048, 2048, size=shape, dtype="i2")
+
+    root = zarr.open_group(str(tmp_path / "capture.zarr"), mode="w")
+    source = root.create_array(
+        "traces",
+        data=data,
+        chunks=source_chunks,
+        compressors=zarr.codecs.BloscCodec(cname="zstd", clevel=9, shuffle="shuffle"),
+    )
+    out = root.create_group("rechunked")
+    if option_style == "zarr3":
+        target_options = {
+            "compressors": zarr.codecs.BloscCodec(
+                cname="zstd", clevel=9, shuffle="shuffle"
+            ),
+            "overwrite": True,
+        }
+        temp_options = {"compressors": zarr.codecs.ZstdCodec(level=5)}
+    else:
+        target_options = {
+            "compressor": zarr.codecs.BloscCodec(
+                cname="zstd", clevel=9, shuffle="shuffle"
+            ),
+            "overwrite": True,
+        }
+        temp_options = {"compressor": zarr.codecs.ZstdCodec(level=5)}
+
+    rechunked = api.rechunk(
+        source=source,
+        target_chunks=target_chunks,
+        target_store=out,
+        target_options=target_options,
+        array_name="traces",
+        max_mem=1_000_000,
+        temp_store=out.create_group("rechunk_tmp", overwrite=True),
+        temp_options=temp_options,
+        executor=executor,
+    )
+    assert rechunked._intermediate is not None
+    result = rechunked.execute()
+    del out["rechunk_tmp"]
+
+    assert isinstance(result, zarr.Array)
+    assert result.chunks == target_chunks
+    assert result.dtype == np.dtype("i2")
+    assert isinstance(result.compressors[0], zarr.codecs.BloscCodec)
+    np.testing.assert_array_equal(root["rechunked/traces"][...], data)
+    assert "rechunk_tmp" not in out

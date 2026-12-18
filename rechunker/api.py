@@ -1,6 +1,7 @@
 """User-facing functions."""
 import html
 import textwrap
+import warnings
 from collections import defaultdict
 from typing import Union
 
@@ -31,11 +32,11 @@ class Rechunked:
     ...                     temp_store=intermediate)
     >>> rechunked
     <Rechunked>
-    * Source      : <zarr.core.Array (4, 4) float64>
-    * Intermediate: dask.array<from-zarr, ... >
-    * Target      : <zarr.core.Array (4, 4) float64>
+    * Source      : <Array file://source.zarr shape=(4, 4) dtype=float64>
+    * Intermediate: <Array file://intermediate.zarr shape=(4, 4) dtype=float64>
+    * Target      : <Array file://target.zarr shape=(4, 4) dtype=float64>
     >>> rechunked.execute()
-    <zarr.core.Array (4, 4) float64>
+    <Array file://target.zarr shape=(4, 4) dtype=float64>
     """
 
     def __init__(self, executor, plan, source, intermediate, target):
@@ -145,24 +146,38 @@ def _zarr_empty(shape, store_or_group, chunks, dtype, name=None, **kwargs):
     # wrapper that maybe creates the array within a group
     if isinstance(store_or_group, zarr.Group):
         assert name is not None
-        return store_or_group.empty(
+        return store_or_group.create_array(
             name, shape=shape, chunks=chunks, dtype=dtype, **kwargs
         )
     else:
         # ignore name
-        return zarr.empty(
-            shape, chunks=chunks, dtype=dtype, store=store_or_group, **kwargs
+        return zarr.create_array(
+            store_or_group, shape=shape, chunks=chunks, dtype=dtype, **kwargs
         )
 
 
+# Keyword arguments of ``zarr.create_array`` that may be passed through
+# ``target_options`` / ``temp_options``.
 ZARR_OPTIONS = [
-    "compressor",
+    "compressors",
     "filters",
+    "serializer",
+    "fill_value",
     "order",
+    "overwrite",
+    "config",
+    "dimension_names",
+    "chunk_key_encoding",
+    "zarr_format",
+]
+
+# zarr 2 option names that are still accepted and translated by
+# ``_normalize_options``.
+ZARR2_OPTIONS = [
+    "compressor",
+    "write_empty_chunks",
     "cache_metadata",
     "cache_attrs",
-    "overwrite",
-    "write_empty_chunks",
 ]
 
 
@@ -170,11 +185,31 @@ def _validate_options(options):
     if not options:
         return
     for o in options:
-        if o not in ZARR_OPTIONS:
+        if o not in ZARR_OPTIONS and o not in ZARR2_OPTIONS:
             raise ValueError(
                 f"Zarr options must not include {o} (got {o}={options[o]}). "
                 f"Only the following options are supported: {ZARR_OPTIONS}."
             )
+
+
+def _normalize_options(options):
+    """Translate zarr 2 style options into ``zarr.create_array`` keywords."""
+    if not options:
+        return {}
+    options = dict(options)
+    if "compressor" in options:
+        if "compressors" in options:
+            raise ValueError("Specify only one of 'compressor' and 'compressors'.")
+        options["compressors"] = options.pop("compressor")
+    if "write_empty_chunks" in options:
+        config = dict(options.get("config") or {})
+        config.setdefault("write_empty_chunks", options.pop("write_empty_chunks"))
+        options["config"] = config
+    for o in ("cache_metadata", "cache_attrs"):
+        if o in options:
+            warnings.warn(f"zarr option '{o}' has no effect in zarr 3; ignored")
+            options.pop(o)
+    return options
 
 
 def _get_executor(name: str) -> CopySpecExecutor:
@@ -256,19 +291,21 @@ def rechunk(
         string (e.g. ``100MB``) can also be used.
     target_store : str, MutableMapping, or zarr.Store object
         The location in which to store the final, rechunked result.
-        Will be passed directly to :py:meth:`zarr.creation.create`
+        Will be passed directly to :py:func:`zarr.create_array`
     target_options: Dict, optional
         Additional keyword arguments used to control array storage.
         If the source is :py:class:`xarray.Dataset`, then these options will be used
         to encode variables in the same manner as the ``encoding`` parameter in
         :py:meth:`xarray.Dataset.to_zarr`. Otherwise, these options will be passed
-        to :py:meth:`zarr.creation.create`. The structure depends on ``source``.
+        to :py:func:`zarr.create_array`. The structure depends on ``source``.
 
         - For a single array source, this should be a single dict such
-          as ``{'compressor': zarr.Blosc(), 'order': 'F'}``.
+          as ``{'compressors': zarr.codecs.BloscCodec(), 'order': 'F'}``.
+          The zarr 2 names ``compressor`` and ``write_empty_chunks`` are still
+          accepted and translated.
         - For a group of arrays, a nested dict is required with values
           like the above keyed by array name.  For example,
-          ``{'foo': {'compressor': zarr.Blosc(), 'order': 'F'}, 'bar': {'compressor': None}}``.
+          ``{'foo': {'compressors': zarr.codecs.BloscCodec(), 'order': 'F'}, 'bar': {'compressors': None}}``.
 
     temp_store : str, MutableMapping, or zarr.Store object, optional
         Location of temporary store for intermediate data. Can be deleted
@@ -355,12 +392,11 @@ def parse_target_chunks_from_dim_chunks(ds, target_chunks):
 def _copy_group_attributes(source, target):
     """Visit every source group and create it on the target and move any attributes found."""
 
-    def _update_group_attrs(name):
-        if isinstance(source.get(name), zarr.Group):
-            group = target.create_group(name)
-            group.attrs.update(source.get(name).attrs)
-
-    source.visit(_update_group_attrs)
+    # members are yielded parent first, so intermediate groups exist already
+    for name, member in source.members(max_depth=None):
+        if isinstance(member, zarr.Group):
+            group = target.require_group(name)
+            group.attrs.update(member.attrs)
 
 
 def _setup_rechunk(
@@ -449,7 +485,7 @@ def _setup_rechunk(
             # with the current chunking (only necessary for on-disk arrays)
             kws = {}
             if Version(xarray.__version__) >= Version("2025.03.1"):
-                kws = {"zarr_format": 2}
+                kws = {"zarr_format": target_group.metadata.zarr_format}
             variable_encoding = extract_zarr_variable_encoding(
                 variable, raise_on_invalid=False, name=name, **kws
             )
@@ -459,7 +495,11 @@ def _setup_rechunk(
 
             # Restrict options to only those that are specific to zarr and
             # not managed internally
-            options = {k: v for k, v in options.items() if k in ZARR_OPTIONS}
+            options = {
+                k: v
+                for k, v in options.items()
+                if k in ZARR_OPTIONS or k in ZARR2_OPTIONS
+            }
             _validate_options(options)
 
             # Extract array attributes along with reserved property for
@@ -482,7 +522,7 @@ def _setup_rechunk(
 
         return copy_specs, temp_group, target_group
 
-    elif isinstance(source, zarr.hierarchy.Group):
+    elif isinstance(source, zarr.Group):
         if not isinstance(target_chunks, dict):
             raise ValueError(
                 "You must specify ``target-chunks`` as a dict when rechunking a group."
@@ -521,7 +561,7 @@ def _setup_rechunk(
 
         return copy_specs, temp_group, target_group
 
-    elif isinstance(source, (zarr.core.Array, dask.array.Array)):
+    elif isinstance(source, (zarr.Array, dask.array.Array)):
         if (
             isinstance(target_store, zarr.Group) or isinstance(temp_store, zarr.Group)
         ) and array_name is None:
@@ -559,6 +599,8 @@ def _setup_array_rechunk(
 ) -> CopySpec:
     _validate_options(target_options)
     _validate_options(temp_options)
+    target_options = _normalize_options(target_options)
+    temp_options = _normalize_options(temp_options)
     shape = source_array.shape
     source_chunks = (
         source_array.chunksize
@@ -586,7 +628,7 @@ def _setup_array_rechunk(
     max_mem = dask.utils.parse_bytes(max_mem)
 
     # don't consolidate reads for Dask arrays
-    consolidate_reads = isinstance(source_array, zarr.core.Array)
+    consolidate_reads = isinstance(source_array, zarr.Array)
     read_chunks, int_chunks, write_chunks = rechunking_plan(
         shape,
         source_chunks,
@@ -608,7 +650,7 @@ def _setup_array_rechunk(
         target_chunks,
         dtype,
         name=name,
-        **(target_options or {}),
+        **target_options,
     )
     try:
         target_array.attrs.update(source_array.attrs)
@@ -631,7 +673,7 @@ def _setup_array_rechunk(
             int_chunks,
             dtype,
             name=name,
-            **(temp_options or {}),
+            **temp_options,
         )
 
     read_proxy = ArrayProxy(source_array, read_chunks)

@@ -5,10 +5,13 @@ import warnings
 from math import prod
 from unittest.mock import patch
 
-import hypothesis.strategies as st
 import numpy as np
 import pytest
-from hypothesis import assume, given
+
+pytest.importorskip("hypothesis")
+
+import hypothesis.strategies as st  # noqa: E402
+from hypothesis import assume, given  # noqa: E402
 
 from rechunker.algorithm import (
     ExcessiveIOWarning,
